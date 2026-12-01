@@ -50,6 +50,43 @@ macOS-Schlüsselbund hinterlegte Developer-ID und das Notarisierungsprofil
 
 Die Web-Oberfläche liegt in `dist/`, der native Tauri-Code in `src-tauri/`.
 
+## Themen-Schnittstelle
+
+Desktop-Themen wie [Winter Theme](https://github.com/nojan01/Winter_Theme_macOS)
+können den nächsten Alarm anzeigen und WeckPilot ein- und ausblenden. Die
+Schnittstelle gibt es seit Version 1.1.11. Alle Themen nutzen dieselbe
+WeckPilot-App; eine eigene Variante je Thema ist nicht nötig.
+
+**Erkennen.** `Info.plist` enthält `WeckPilotThemeControl` mit der Version der
+Schnittstelle (derzeit `1`). Die Bundle-Kennung ist `com.alarmmaster.clock`.
+
+**Starten ohne Dock-Symbol.** Ein Thema startet WeckPilot mit dem Parameter
+`--desklet`. Öffnet der Benutzer die App später selbst, erscheint das
+Dock-Symbol wie gewohnt.
+
+**Steuern.** WeckPilot hört auf dem Unix-Socket `weckpilot-control.sock` im
+temporären Verzeichnis des Benutzers (`$TMPDIR`). Jede Verbindung sendet genau
+ein Byte:
+
+| Byte | Wirkung |
+| --- | --- |
+| `s` | Fenster zeigen |
+| `t` | Fenster zeigen oder, wenn es sichtbar ist, ausblenden |
+| `r` | Fenster zeigen und das Dock-Symbol einblenden |
+
+Andere Bytes werden verworfen.
+
+**Eine Instanz.** Es läuft immer nur ein WeckPilot. Ein zweiter Start reicht
+seinen Wunsch an die laufende Instanz weiter und beendet sich: mit `--desklet`
+als `s`, sonst als `r`.
+
+**Nächster Alarm.** Ist der Wake-Helper eingerichtet, steht der nächste Alarm
+in `/Users/Shared/WeckPilot/schedule.json`: `enabled`, `nextWake`
+(`yyyy-MM-dd'T'HH:mm:ss`, Ortszeit), `alarmTime` und `label`.
+
+Winter Theme 0.38 nutzte die Namen `--winter-desklet`,
+`winter-weckpilot.sock` und `WinterThemeDeskletLaunch`. Sie bleiben gültig.
+
 ## Datenschutz
 
 Alarme und Einstellungen werden lokal auf dem Gerät gespeichert. Die Oberfläche

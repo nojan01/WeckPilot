@@ -575,9 +575,194 @@ fn set_menu_language(app: tauri::AppHandle, language: String) -> Result<(), Stri
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Theme-Steuerung
+//
+// Desktop-Themen wie Winter Theme zeigen den naechsten Alarm in einem Desklet
+// und blenden WeckPilot per Klick ein oder aus. Dafuer gibt es drei Bausteine:
+//
+// * Startparameter `--desklet`: WeckPilot startet ohne Dock-Symbol.
+// * Steuer-Socket `weckpilot-control.sock` im temporaeren Verzeichnis des
+//   Benutzers. Jede Verbindung sendet ein Byte, siehe `ControlCommand`.
+// * Einzelinstanz: Ein zweiter Start reicht seinen Wunsch an die laufende
+//   Instanz weiter und beendet sich.
+//
+// Die Namen mit `winter` stammen aus Winter Theme 0.38 und bleiben gueltig.
+// Die Schnittstelle ist in der README unter "Themen-Schnittstelle" beschrieben.
+// ---------------------------------------------------------------------------
+
+/// Startparameter, mit denen ein Thema WeckPilot ohne Dock-Symbol startet.
+const DESKLET_ARGUMENTS: [&str; 2] = ["--desklet", "--winter-desklet"];
+
+/// Dateinamen der Steuer-Sockets im temporaeren Verzeichnis des Benutzers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const CONTROL_SOCKETS: [&str; 2] = ["weckpilot-control.sock", "winter-weckpilot.sock"];
+
+/// Befehle, die ein Thema ueber den Steuer-Socket sendet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum ControlCommand {
+    /// `s`: Fenster zeigen.
+    Show,
+    /// `t`: Fenster zeigen oder, wenn es sichtbar ist, ausblenden.
+    Toggle,
+    /// `r`: Fenster zeigen und das Dock-Symbol einblenden.
+    ShowInDock,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl ControlCommand {
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            b's' => Some(Self::Show),
+            b't' => Some(Self::Toggle),
+            b'r' => Some(Self::ShowInDock),
+            _ => None,
+        }
+    }
+
+    fn byte(self) -> u8 {
+        match self {
+            Self::Show => b's',
+            Self::Toggle => b't',
+            Self::ShowInDock => b'r',
+        }
+    }
+}
+
+/// Ob einer der Startparameter WeckPilot als Begleiter eines Themas ausweist.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn started_by_theme<I, A>(arguments: I) -> bool
+where
+    I: IntoIterator<Item = A>,
+    A: AsRef<std::ffi::OsStr>,
+{
+    arguments
+        .into_iter()
+        .any(|argument| DESKLET_ARGUMENTS.iter().any(|known| argument.as_ref() == *known))
+}
+
+#[cfg(target_os = "macos")]
+fn open_alarm_lock() -> Option<std::fs::File> {
+    let home = std::env::var_os("HOME")?;
+    let directory = std::path::PathBuf::from(home)
+        .join("Library/Application Support/com.alarmmaster.clock");
+    std::fs::create_dir_all(&directory).ok()?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("alarm-instance.lock"))
+        .ok()
+}
+
+/// Liefert `None` nur, wenn eine andere Instanz die Sperre haelt. Laesst sich
+/// die Sperre gar nicht nutzen, startet der Wecker trotzdem, dann ohne Sperre:
+/// Ein Wecker, der wegen eines Dateifehlers nicht startet, waere schlimmer als
+/// zwei Instanzen.
+#[cfg(target_os = "macos")]
+fn acquire_alarm_instance() -> Option<Option<std::fs::File>> {
+    let Some(lock) = open_alarm_lock() else {
+        return Some(None);
+    };
+    match lock.try_lock() {
+        Ok(()) => Some(Some(lock)),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(std::fs::TryLockError::Error(_)) => Some(None),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn control_socket_paths() -> Vec<std::path::PathBuf> {
+    let directory = std::env::temp_dir();
+    CONTROL_SOCKETS.iter().map(|name| directory.join(name)).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn apply_control_command(app: &tauri::AppHandle, command: ControlCommand) {
+    use tauri::Manager;
+
+    if command == ControlCommand::ShowInDock {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        if command == ControlCommand::Toggle && window.is_visible().unwrap_or(false) {
+            let _ = window.hide();
+        } else {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
+}
+
+/// Reicht den Start an die laufende Instanz weiter. Ein Start durch ein Thema
+/// zeigt nur das Fenster, ein direkter Start blendet auch das Dock-Symbol ein.
+#[cfg(target_os = "macos")]
+fn forward_launch(from_theme: bool) {
+    use std::io::Write;
+
+    let command = if from_theme {
+        ControlCommand::Show
+    } else {
+        ControlCommand::ShowInDock
+    };
+    for _ in 0..10 {
+        for socket in control_socket_paths() {
+            if let Ok(mut channel) = std::os::unix::net::UnixStream::connect(socket) {
+                let _ = channel.write_all(&[command.byte()]);
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
+/// Nimmt Befehle auf einem Steuer-Socket an und fuehrt sie im Hauptthread aus.
+#[cfg(target_os = "macos")]
+fn listen_for_commands(controller: std::os::unix::net::UnixListener, app: tauri::AppHandle) {
+    use std::io::Read;
+
+    for channel in controller.incoming() {
+        let Ok(mut channel) = channel else {
+            // Ohne Pause wuerde ein dauerhaft fehlschlagendes accept den Thread auslasten.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        };
+        let _ = channel.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+        let mut received = [0];
+        if channel.read_exact(&mut received).is_err() {
+            continue;
+        }
+        if let Some(command) = ControlCommand::from_byte(received[0]) {
+            let target = app.clone();
+            let _ = app.run_on_main_thread(move || apply_control_command(&target, command));
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    #[cfg(target_os = "macos")]
+    let from_theme = started_by_theme(std::env::args_os());
+    #[cfg(target_os = "macos")]
+    let Some(_alarm_instance) = acquire_alarm_instance() else {
+        forward_launch(from_theme);
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    let controllers: Vec<std::os::unix::net::UnixListener> = control_socket_paths()
+        .into_iter()
+        .filter_map(|socket| {
+            // Ein Socket einer beendeten Instanz wuerde das Binden verhindern.
+            let _ = std::fs::remove_file(&socket);
+            std::os::unix::net::UnixListener::bind(socket).ok()
+        })
+        .collect();
+
+    #[allow(unused_mut)]
+    let mut app = tauri::Builder::default()
         .enable_macos_default_menu(false)
         .menu(|app| {
             #[cfg(target_os = "macos")]
@@ -613,8 +798,39 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    // Die App ist als Agent ohne Dock-Symbol angemeldet (LSUIElement). Ein
+    // normaler Start blendet das Dock-Symbol hier ein, ein Start durch ein
+    // Thema laesst es weg.
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(if from_theme {
+        tauri::ActivationPolicy::Accessory
+    } else {
+        tauri::ActivationPolicy::Regular
+    });
+    #[cfg(target_os = "macos")]
+    for controller in controllers {
+        let handle = app.handle().clone();
+        std::thread::spawn(move || listen_for_commands(controller, handle));
+    }
+    #[cfg(target_os = "macos")]
+    let started = std::time::Instant::now();
+    app.run(move |app, event| {
+        // Oeffnet der Benutzer die von einem Thema gestartete App spaeter selbst,
+        // soll sie sich wie nach einem normalen Start verhalten. Das Reopen
+        // direkt beim Start gehoert noch zum Start durch das Thema.
+        #[cfg(target_os = "macos")]
+        if from_theme
+            && started.elapsed() > std::time::Duration::from_secs(2)
+            && matches!(event, tauri::RunEvent::Reopen { .. })
+        {
+            apply_control_command(app, ControlCommand::ShowInDock);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app, event);
+    });
 }
 
 #[cfg(test)]
@@ -697,6 +913,32 @@ mod tests {
         for (feld, deutsch, englisch) in paare {
             assert_ne!(deutsch, englisch, "{feld} ist nicht uebersetzt");
             assert!(!deutsch.is_empty() && !englisch.is_empty(), "{feld} ist leer");
+        }
+    }
+
+    #[test]
+    fn started_by_theme_erkennt_beide_startparameter() {
+        assert!(started_by_theme(["WeckPilot", "--desklet"]));
+        // Winter Theme 0.38 startet noch mit dem alten Namen.
+        assert!(started_by_theme(["WeckPilot", "--winter-desklet"]));
+
+        // Gegenprobe: ein normaler Start und aehnliche Parameter zaehlen nicht.
+        assert!(!started_by_theme(["WeckPilot"]));
+        assert!(!started_by_theme(["WeckPilot", "--desklets", "desklet"]));
+    }
+
+    #[test]
+    fn control_command_versteht_genau_die_drei_befehle() {
+        for command in [ControlCommand::Show, ControlCommand::Toggle, ControlCommand::ShowInDock] {
+            assert_eq!(ControlCommand::from_byte(command.byte()), Some(command));
+        }
+        assert_eq!(ControlCommand::from_byte(b's'), Some(ControlCommand::Show));
+        assert_eq!(ControlCommand::from_byte(b't'), Some(ControlCommand::Toggle));
+        assert_eq!(ControlCommand::from_byte(b'r'), Some(ControlCommand::ShowInDock));
+
+        // Gegenprobe: alles andere wird verworfen.
+        for unbekannt in [b'S', b'x', 0, b'\n'] {
+            assert_eq!(ControlCommand::from_byte(unbekannt), None);
         }
     }
 }
