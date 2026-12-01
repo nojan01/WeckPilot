@@ -1,5 +1,7 @@
 # WeckPilot
 
+**Deutsch** | [English](README.en.md)
+
 WeckPilot ist eine moderne, native Wecker-Anwendung für macOS. Mehrere
 Weckzeiten, Wochenpläne und eine sanft ansteigende Lautstärke lassen sich in
 einer kompakten Oberfläche verwalten.
