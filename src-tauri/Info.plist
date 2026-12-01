@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Ohne Dock-Symbol anmelden; ein normaler Start blendet es zur Laufzeit ein. -->
+    <key>LSUIElement</key>
+    <true/>
+    <!-- Version der Themen-Schnittstelle, siehe README. -->
+    <key>WeckPilotThemeControl</key>
+    <integer>1</integer>
+    <!-- Kennung, an der Winter Theme 0.38 die Schnittstelle erkennt. -->
+    <key>WinterThemeDeskletLaunch</key>
+    <true/>
+</dict>
+</plist>
